@@ -1,0 +1,491 @@
+#!/usr/bin/env bash
+# http-protologist
+# Check which HTTP protocol versions are usable on a given target URL.
+# Uses curl for HTTP/1.x, HTTP/2, HTTP/3 and a raw GET for HTTP/0.9-style probing.
+
+set -uo pipefail
+
+readonly TOOL_NAME="http-protologist"
+readonly SCRIPT_NAME="$(basename "$0")"
+
+readonly DEFAULT_TIMEOUT=8
+readonly DEFAULT_CONNECT_TIMEOUT=5
+readonly HTTP09_PREVIEW_BYTES=4096
+
+USE_COLOR=0
+if [ -t 1 ]; then
+  USE_COLOR=1
+fi
+
+# Colors are enabled only when stdout is a TTY.
+if [ "$USE_COLOR" -eq 1 ]; then
+  readonly C_RESET=$'\033[0m'
+  readonly C_BOLD=$'\033[1m'
+  readonly C_DIM=$'\033[2m'
+  readonly C_RED=$'\033[31m'
+  readonly C_GREEN=$'\033[32m'
+  readonly C_YELLOW=$'\033[33m'
+  readonly C_CYAN=$'\033[36m'
+  readonly C_GRAY=$'\033[90m'
+else
+  readonly C_RESET=''
+  readonly C_BOLD=''
+  readonly C_DIM=''
+  readonly C_RED=''
+  readonly C_GREEN=''
+  readonly C_YELLOW=''
+  readonly C_CYAN=''
+  readonly C_GRAY=''
+fi
+
+TARGET_URL=''
+TARGET_SCHEME=''
+TARGET_HOST=''
+TARGET_PORT=''
+TARGET_PATH=''
+
+usage() {
+  cat <<EOF
+$TOOL_NAME — HTTP protocol version probe from HTTP/0.9-style responses to HTTP/3.
+
+Usage:
+  $SCRIPT_NAME <url>
+
+Examples:
+  $SCRIPT_NAME https://example.com/
+  $SCRIPT_NAME http://192.168.1.1/
+  $SCRIPT_NAME example.com
+EOF
+}
+
+die() {
+  printf '%s[error]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf '%s[warn]%s  %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2
+}
+
+has_command() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+curl_has_feature() {
+  curl -V 2>/dev/null | grep -q "$1"
+}
+
+normalize_url() {
+  local input="$1"
+
+  if [[ "$input" =~ ^https?:// ]]; then
+    printf '%s' "$input"
+  else
+    # HTTPS by default is usually the least surprising behavior for web probing.
+    printf 'https://%s' "$input"
+  fi
+}
+
+extract_scheme() {
+  printf '%s' "$1" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*)://.*#\1#'
+}
+
+extract_authority() {
+  printf '%s' "$1" | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://([^/]*).*#\1#'
+}
+
+extract_host() {
+  local url="$1"
+  local authority
+
+  authority="$(extract_authority "$url")"
+  authority="${authority##*@}"
+
+  if [[ "$authority" =~ ^\[.*\](:[0-9]+)?$ ]]; then
+    printf '%s' "$authority" | sed -E 's#^\[([^]]+)\](:[0-9]+)?$#\1#'
+  else
+    printf '%s' "$authority" | sed -E 's#:([0-9]+)$##'
+  fi
+}
+
+extract_port() {
+  local url="$1"
+  local scheme="$2"
+  local authority
+
+  authority="$(extract_authority "$url")"
+  authority="${authority##*@}"
+
+  if [[ "$authority" =~ ^\[.*\]:([0-9]+)$ ]]; then
+    printf '%s' "$authority" | sed -E 's#^\[[^]]+\]:([0-9]+)$#\1#'
+  elif [[ "$authority" =~ :[0-9]+$ ]] && [[ ! "$authority" =~ :.*: ]]; then
+    printf '%s' "$authority" | sed -E 's#^.*:([0-9]+)$#\1#'
+  elif [ "$scheme" = "https" ]; then
+    printf '443'
+  else
+    printf '80'
+  fi
+}
+
+extract_path() {
+  local url="$1"
+  local path
+
+  path="$(printf '%s' "$url" | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*(/.*)?#\1#')"
+
+  if [ -z "$path" ]; then
+    printf '/'
+  else
+    printf '%s' "$path"
+  fi
+}
+
+make_tmp_file() {
+  mktemp 2>/dev/null || mktemp -t http-protologist
+}
+
+hr() {
+  printf '%s\n' "${C_GRAY}────────────────────────────────────────────────────────────────────────────${C_RESET}"
+}
+
+print_header() {
+  local url="$1"
+  local host="$2"
+  local port="$3"
+  local scheme="$4"
+
+  hr
+  printf '%s%s%s\n' "$C_BOLD" "$TOOL_NAME — HTTP protocol version report" "$C_RESET"
+  hr
+  printf '%-18s %s\n' "URL:" "$url"
+  printf '%-18s %s\n' "Host:" "$host"
+  printf '%-18s %s\n' "Port:" "$port"
+  printf '%-18s %s\n' "Scheme:" "$scheme"
+  hr
+  printf '%-18s %-10s %-16s %-8s %s\n' "Version" "Result" "content_length" "status" "Details"
+  hr
+}
+
+print_result() {
+  local version="$1"
+  local result="$2"
+  local content_length="$3"
+  local status="$4"
+  local details="$5"
+
+  local result_color="$C_RED"
+
+  case "$result" in
+    OK) result_color="$C_GREEN" ;;
+    SKIP) result_color="$C_YELLOW" ;;
+    FAIL) result_color="$C_RED" ;;
+    MAYBE) result_color="$C_YELLOW" ;;
+  esac
+
+  printf '%-18s ' "$version"
+  printf '%s%-10s%s ' "$result_color" "$result" "$C_RESET"
+  printf '%-16s %-8s %s\n' "$content_length" "$status" "$details"
+}
+
+clean_one_line() {
+  sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//'
+}
+
+run_curl_probe() {
+  local version_name="$1"
+  shift
+
+  local tmp_body
+  local tmp_err
+  local writeout
+  local rc
+  local body_size
+
+  tmp_body="$(make_tmp_file)" || {
+    print_result "$version_name" "FAIL" "n/a" "n/a" "could not create temporary body file"
+    return
+  }
+
+  tmp_err="$(make_tmp_file)" || {
+    rm -f "$tmp_body"
+    print_result "$version_name" "FAIL" "n/a" "n/a" "could not create temporary error file"
+    return
+  }
+
+  # We use GET rather than HEAD so content_length is the actual downloaded body size.
+  writeout="$(
+    curl \
+      --silent \
+      --show-error \
+      --location \
+      --insecure \
+      --max-time "$DEFAULT_TIMEOUT" \
+      --connect-timeout "$DEFAULT_CONNECT_TIMEOUT" \
+      --output "$tmp_body" \
+      --write-out 'http_version=%{http_version} status=%{http_code} content_length=%{size_download}' \
+      "$@" \
+      "$TARGET_URL" 2>"$tmp_err"
+  )"
+
+  rc=$?
+  body_size="$(wc -c < "$tmp_body" | tr -d ' ')"
+
+  if [ "$rc" -eq 0 ]; then
+    local negotiated
+    local status
+    local curl_size
+
+    negotiated="$(printf '%s' "$writeout" | sed -nE 's/.*http_version=([^ ]+).*/\1/p')"
+    status="$(printf '%s' "$writeout" | sed -nE 's/.*status=([^ ]+).*/\1/p')"
+    curl_size="$(printf '%s' "$writeout" | sed -nE 's/.*content_length=([^ ]+).*/\1/p')"
+
+    [ -z "$negotiated" ] && negotiated="unknown"
+    [ -z "$status" ] && status="unknown"
+    [ -z "$curl_size" ] && curl_size="$body_size"
+
+    print_result "$version_name" "OK" "$curl_size" "$status" "negotiated HTTP/$negotiated"
+  else
+    local err
+
+    err="$(tr '\n' ' ' < "$tmp_err" | clean_one_line)"
+    [ -z "$err" ] && err="curl exited with code $rc"
+
+    print_result "$version_name" "FAIL" "$body_size" "n/a" "$err"
+  fi
+
+  rm -f "$tmp_body" "$tmp_err"
+}
+
+run_alt_svc_probe() {
+  local alt_svc
+
+  alt_svc="$(
+    curl \
+      --silent \
+      --show-error \
+      --insecure \
+      --head \
+      --max-time "$DEFAULT_TIMEOUT" \
+      --connect-timeout "$DEFAULT_CONNECT_TIMEOUT" \
+      "$TARGET_URL" 2>/dev/null \
+      | grep -i '^alt-svc:' \
+      | tr -d '\r'
+  )"
+
+  hr
+  printf '%s%s%s\n' "$C_BOLD" "Alt-Svc" "$C_RESET"
+
+  if [ -n "$alt_svc" ]; then
+    printf '%s\n' "$alt_svc"
+  else
+    printf '%s\n' "No Alt-Svc header found"
+  fi
+}
+
+run_http09_over_https() {
+  local request_path="$1"
+  local output_file="$2"
+  local error_file="$3"
+
+  printf 'GET %s\r\n' "$request_path" \
+    | openssl s_client \
+        -quiet \
+        -connect "$TARGET_HOST:$TARGET_PORT" \
+        -servername "$TARGET_HOST" \
+        >"$output_file" 2>"$error_file"
+}
+
+run_http09_over_http() {
+  local request_path="$1"
+  local output_file="$2"
+  local error_file="$3"
+
+  printf 'GET %s\r\n' "$request_path" \
+    | nc "$TARGET_HOST" "$TARGET_PORT" \
+        >"$output_file" 2>"$error_file"
+}
+
+run_with_optional_timeout() {
+  local output_file="$1"
+  local error_file="$2"
+  shift 2
+
+  if has_command timeout; then
+    timeout "$DEFAULT_TIMEOUT" "$@" >"$output_file" 2>"$error_file"
+  else
+    "$@" >"$output_file" 2>"$error_file"
+  fi
+}
+
+run_http09_probe() {
+  local request_path="$1"
+  local output_file
+  local error_file
+
+  output_file="$(make_tmp_file)" || {
+    print_result "HTTP/0.9-style" "FAIL" "n/a" "n/a" "could not create temporary output file"
+    return
+  }
+
+  error_file="$(make_tmp_file)" || {
+    rm -f "$output_file"
+    print_result "HTTP/0.9-style" "FAIL" "n/a" "n/a" "could not create temporary error file"
+    return
+  }
+
+  if [ "$TARGET_SCHEME" = "https" ]; then
+    if ! has_command openssl; then
+      print_result "HTTP/0.9-style" "SKIP" "n/a" "n/a" "openssl not found"
+      rm -f "$output_file" "$error_file"
+      return
+    fi
+
+    if has_command timeout; then
+      timeout "$DEFAULT_TIMEOUT" bash -c '
+        request_path="$1"
+        host="$2"
+        port="$3"
+        output_file="$4"
+        error_file="$5"
+
+        printf "GET %s\r\n" "$request_path" \
+          | openssl s_client -quiet -connect "$host:$port" -servername "$host" \
+          >"$output_file" 2>"$error_file"
+      ' _ "$request_path" "$TARGET_HOST" "$TARGET_PORT" "$output_file" "$error_file"
+    else
+      run_http09_over_https "$request_path" "$output_file" "$error_file"
+    fi
+  else
+    if ! has_command nc; then
+      print_result "HTTP/0.9-style" "SKIP" "n/a" "n/a" "nc not found"
+      rm -f "$output_file" "$error_file"
+      return
+    fi
+
+    if has_command timeout; then
+      timeout "$DEFAULT_TIMEOUT" bash -c '
+        request_path="$1"
+        host="$2"
+        port="$3"
+        output_file="$4"
+        error_file="$5"
+
+        printf "GET %s\r\n" "$request_path" \
+          | nc "$host" "$port" \
+          >"$output_file" 2>"$error_file"
+      ' _ "$request_path" "$TARGET_HOST" "$TARGET_PORT" "$output_file" "$error_file"
+    else
+      run_http09_over_http "$request_path" "$output_file" "$error_file"
+    fi
+  fi
+
+  local rc=$?
+  local content_length
+  local first_line
+  local details
+
+  content_length="$(wc -c < "$output_file" | tr -d ' ')"
+  first_line="$(head -n 1 "$output_file" | tr -d '\r')"
+
+  if [ "$content_length" -eq 0 ]; then
+    local err
+
+    err="$(tr '\n' ' ' < "$error_file" | clean_one_line)"
+
+    if [ "$rc" -eq 124 ]; then
+      details="timeout with no body"
+    elif [ -n "$err" ]; then
+      details="$err"
+    else
+      details="no response body"
+    fi
+
+    print_result "HTTP/0.9-style" "FAIL" "$content_length" "n/a" "$details"
+  elif printf '%s' "$first_line" | grep -q '^HTTP/'; then
+    print_result "HTTP/0.9-style" "MAYBE" "$content_length" "n/a" "normal HTTP status line received, not a pure HTTP/0.9 body"
+  else
+    print_result "HTTP/0.9-style" "OK" "$content_length" "n/a" "body received without HTTP status line"
+  fi
+
+  hr
+  printf '%s%s%s\n' "$C_BOLD" "HTTP/0.9-style output preview" "$C_RESET"
+
+  if [ "$content_length" -eq 0 ]; then
+    printf '%s%s%s\n' "$C_DIM$C_RED" "<empty>" "$C_RESET"
+  else
+    # Raw HTTP/0.9-style output is shown in dim red as requested.
+    # ANSI escape sequences are stripped from the remote output before printing.
+    head -c "$HTTP09_PREVIEW_BYTES" "$output_file" \
+      | sed 's/\x1b\[[0-9;]*m//g' \
+      | while IFS= read -r line || [ -n "$line" ]; do
+          printf '%s%s%s\n' "$C_DIM$C_RED" "$line" "$C_RESET"
+        done
+
+    if [ "$content_length" -gt "$HTTP09_PREVIEW_BYTES" ]; then
+      printf '%s... truncated after %s bytes ...%s\n' "$C_DIM$C_RED" "$HTTP09_PREVIEW_BYTES" "$C_RESET"
+    fi
+  fi
+
+  rm -f "$output_file" "$error_file"
+}
+
+main() {
+  if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+  fi
+
+  if [ "$#" -ne 1 ]; then
+    usage >&2
+    exit 1
+  fi
+
+  has_command curl || die "curl is required"
+  has_command sed || die "sed is required"
+  has_command grep || die "grep is required"
+  has_command wc || die "wc is required"
+  has_command head || die "head is required"
+  has_command tr || die "tr is required"
+
+  if ! has_command timeout; then
+    warn "timeout not found; raw HTTP/0.9 probing may hang on unresponsive targets"
+  fi
+
+  TARGET_URL="$(normalize_url "$1")"
+  TARGET_SCHEME="$(extract_scheme "$TARGET_URL")"
+  TARGET_HOST="$(extract_host "$TARGET_URL")"
+  TARGET_PORT="$(extract_port "$TARGET_URL" "$TARGET_SCHEME")"
+  TARGET_PATH="$(extract_path "$TARGET_URL")"
+
+  if [ "$TARGET_SCHEME" != "http" ] && [ "$TARGET_SCHEME" != "https" ]; then
+    die "unsupported URL scheme: $TARGET_SCHEME"
+  fi
+
+  if [ -z "$TARGET_HOST" ]; then
+    die "could not extract host from URL: $TARGET_URL"
+  fi
+
+  print_header "$TARGET_URL" "$TARGET_HOST" "$TARGET_PORT" "$TARGET_SCHEME"
+
+  run_curl_probe "HTTP/1.0" --http1.0
+  run_curl_probe "HTTP/1.1" --http1.1
+
+  if curl_has_feature "HTTP2"; then
+    run_curl_probe "HTTP/2" --http2
+  else
+    print_result "HTTP/2" "SKIP" "n/a" "n/a" "curl not built with HTTP2 support"
+  fi
+
+  if curl_has_feature "HTTP3"; then
+    run_curl_probe "HTTP/3 only" --http3-only
+  else
+    print_result "HTTP/3 only" "SKIP" "n/a" "n/a" "curl not built with HTTP3 support"
+  fi
+
+  run_http09_probe "$TARGET_PATH"
+  run_alt_svc_probe
+
+  hr
+}
+
+main "$@"
